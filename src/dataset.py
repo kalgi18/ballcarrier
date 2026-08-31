@@ -31,6 +31,17 @@ def set_camera(enabled):
     NO_CAMERA = not enabled
 
 
+# Ablation switch for track re-identification (src/reid.py), same rationale
+# as NO_CAMERA. On by default: unlike camera/ball/team, it needs no video
+# decode and no cache file, so there is no reason not to run it.
+NO_REID = False
+
+
+def set_reid(enabled):
+    global NO_REID
+    NO_REID = not enabled
+
+
 def load(cache, source=None):
     """Read one harvested cache into a list of shot dicts."""
     cache = Path(cache)
@@ -56,10 +67,35 @@ def load(cache, source=None):
         with open(cam_pkl, "rb") as fh:
             cams = pickle.load(fh)
 
+    teams = {}
+    team_pkl = cache / "team.pkl"
+    if team_pkl.exists():
+        with open(team_pkl, "rb") as fh:
+            teams = pickle.load(fh)
+
+    video_path = resolve_video({"video": idx.get("video")}, cache) if not NO_REID else None
+
     shots = []
     for meta in idx["shots"]:
         with open(cache / f"shot{meta['shot']:02d}.pkl", "rb") as fh:
             d = pickle.load(fh)
+
+        # Stitch ByteTrack id fragments back into one id per physical player
+        # before anything downstream keys off track id -- trajectories,
+        # labels, team/ball colour sampling all read `per_frame`/`labels`
+        # through this point onward. The geometric matching needs no video
+        # decode (pure geometry over already-loaded boxes), so unlike
+        # camera/ball/team it is computed inline rather than cached; the
+        # referee-swap veto inside it does a handful of targeted seeks on
+        # `video_path` if that file happens to be resolvable, and is a no-op
+        # (not an error) if it isn't.
+        if not NO_REID:
+            from . import reid
+            mapping = reid.stitch(d["per_frame"], sc,
+                                  video=video_path, frame_a=d["frame_a"])
+            d["per_frame"], d["labels"] = reid.apply_map(
+                d["per_frame"], d["labels"], mapping)
+
         n = len(d["per_frame"])
         cam = cams.get(meta["shot"]) if not NO_CAMERA else None
         pos, vel = tracking.build_trajectories(d["per_frame"], fps=fps, cam=cam)
@@ -80,6 +116,7 @@ def load(cache, source=None):
             "meta": meta, "d": d, "pos": pos, "vel": vel, "mask": mask,
             "n": n, "fps": fps, "w": w, "h": h, "sc": sc, "cam": cam,
             "ball_ev": balls.get(meta["shot"], {}),
+            "team": teams.get(meta["shot"], {}),
             "video": idx.get("video"),
             "cache": str(cache),
         })
@@ -155,3 +192,10 @@ def ensure_ball(shot, cache):
     from . import ball
     video = resolve_video(shot, cache)
     return ball.load_or_detect(shot, cache, video)
+
+
+def ensure_team(shot, cache):
+    """Cluster this shot's tracks into teams and store on the shot and cache."""
+    from . import team
+    video = resolve_video(shot, cache)
+    return team.load_or_detect(shot, cache, video)

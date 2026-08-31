@@ -62,7 +62,8 @@ from src import ball, carrier, dataset, evaluate as ev, features  # noqa: E402
 MIN_ROWS = 120
 # Arcade clips are short; dropping them at 120 rows silently empties a fold.
 MIN_ROWS_ARCADE = 30
-SETS = {"traj": 0, "pos": 1, "both": None, "both+ball": "ball"}
+SETS = {"traj": 0, "pos": 1, "both": None, "both+ball": "ball",
+        "both+team": "team", "all": "all"}
 
 
 def attach_dataset(shots, min_rows=MIN_ROWS):
@@ -70,7 +71,8 @@ def attach_dataset(shots, min_rows=MIN_ROWS):
         s["ds"] = features.build_dataset(
             s["pos"], s["vel"], s["d"]["per_frame"], s["d"]["labels"],
             s["mask"], s["n"], s["meta"]["shot"],
-            w=s["w"], h=s["h"], fps=s["fps"], ball=s.get("ball_ev"))
+            w=s["w"], h=s["h"], fps=s["fps"], ball=s.get("ball_ev"),
+            team=s.get("team"))
     return [s for s in shots if len(s["ds"][2]) >= min_rows]
 
 
@@ -108,25 +110,30 @@ def _blocks(shot_or_list, is_list):
         Xt = _trim(np.vstack([s["ds"][0] for s in shot_or_list]))
         Xp = np.vstack([s["ds"][1] for s in shot_or_list])
         Xb = np.vstack([s["ds"][5] for s in shot_or_list])
-        return Xt, Xp, Xb
+        Xtm = np.vstack([s["ds"][6] for s in shot_or_list])
+        return Xt, Xp, Xb, Xtm
     return (_trim(shot_or_list["ds"][0]), shot_or_list["ds"][1],
-            shot_or_list["ds"][5])
+            shot_or_list["ds"][5], shot_or_list["ds"][6])
 
 
-def _select(Xt, Xp, Xb, which):
+def _select(Xt, Xp, Xb, Xtm, which):
     if which == 0:
         return Xt
     if which == 1:
         return Xp
     if which == "ball":
         return np.hstack([Xt, Xp, Xb])
+    if which == "team":
+        return np.hstack([Xt, Xp, Xtm])
+    if which == "all":
+        return np.hstack([Xt, Xp, Xb, Xtm])
     return np.hstack([Xt, Xp])
 
 
 def stack(shots, which):
-    Xt, Xp, Xb = _blocks(shots, True)
+    Xt, Xp, Xb, Xtm = _blocks(shots, True)
     y = np.concatenate([s["ds"][2] for s in shots])
-    return _select(Xt, Xp, Xb, which), y
+    return _select(Xt, Xp, Xb, Xtm, which), y
 
 
 def features_of(shot, which):
@@ -221,6 +228,8 @@ def main():
                          "own unit while only K models are fitted.")
     ap.add_argument("--no-camera", action="store_true",
                     help="ablate the camera-motion correction on velocities")
+    ap.add_argument("--no-reid", action="store_true",
+                    help="ablate track re-identification (src/reid.py)")
     ap.add_argument("--temporal", action="store_true",
                     help="include the time-averaged trajectory features; "
                          "off by default, see DROP_TEMPORAL")
@@ -236,6 +245,7 @@ def main():
     global DROP_TEMPORAL
     DROP_TEMPORAL = not args.temporal
     dataset.set_camera(not args.no_camera)
+    dataset.set_reid(not args.no_reid)
     penalties = [float(x) for x in args.penalties.split(",")]
     dwells = [float(x) for x in str(args.dwell).split(",")]
     cache_specs = {Path(p).name: p for p in args.cache}

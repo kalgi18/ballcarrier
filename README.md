@@ -131,6 +131,23 @@ The carrier's track id changes on **8.7%** of frames where the carrier did not
 change (1,906 of 21,786). Higher than the 3.7% measured on the 2012 footage,
 and it puts a ceiling on how stable any identity this pipeline emits can be.
 
+`src/reid.py` (`--no-reid` to disable) now stitches ByteTrack id fragments
+back together -- matching a lost track's extrapolated exit position, velocity
+and box size against every subsequent track's entry, resolved as a single
+min-cost assignment per shot rather than greedily. On the 4 short held-out
+clips (253 churn-eligible frames, far too few to stand in for the 21,786
+above) it took churn from 7.1% to 6.6% and left frame accuracy on trajectory
+features flat-to-improved, but possession-change recall *fell* on this same
+tiny sample -- consistent with the risk that stitching a track through an
+ambiguous stretch can smooth over a real handoff along with a real churn
+event. A manual audit (`scripts/audit_reid.py`) of every accepted merge found
+and fixed one systematic false-merge mode (the on-field referee's box
+merging with a nearby player's, caught by a jersey-colour veto) and left one
+open: two different, similarly-positioned *same-team* players in a crowd,
+which position and size alone cannot always tell apart. Worth re-measuring on
+the full captures before trusting the churn number moves; not worth trusting
+the possession-change direction from 11 events either way yet.
+
 ### Possession changes
 
 | split | events | precision | recall |

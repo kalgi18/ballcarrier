@@ -39,6 +39,15 @@ POS = ["x_norm", "y_norm", "d_centre", "box_h", "box_area", "y_rank",
 # trajectory/position split is.
 BALL = ["ball_score", "ball_rank"]
 
+# Team evidence: `carrier.convergence` sums approach velocity from every other
+# visible player, which mixes two different things -- a defence actually
+# pursuing the carrier, and a teammate running alongside him (a lead blocker,
+# a trailing receiver) for reasons that have nothing to do with tackling him.
+# Splitting by team should sharpen convergence into what it was meant to
+# measure. Kept as its own group, same rationale as BALL: zero when no
+# team.pkl exists for the shot, so it degrades to a no-op rather than an error.
+TEAM = ["opp_conv", "team_conv", "opp_near", "team_near", "opp_sep", "opp_closing"]
+
 
 def _z(vals):
     a = np.asarray(vals, dtype=np.float64)
@@ -95,11 +104,50 @@ def convergence_at(tid, t, pos, vel, present):
     return carrier.convergence(tid, t, pos, vel, present)
 
 
+def _team_row(tid, t, p_i, present, pos, vel, team, near_r):
+    """Convergence, crowding and closing speed, split into own-team/opponent.
+
+    `team` is empty on a shot with no team.pkl, and a track missing from it
+    (too short to classify) reads as `None` -- either way it falls out of
+    both `opp` and `mate`, so the row is all zeros rather than an error.
+    """
+    own = team.get(tid) if team else None
+    if own is None:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+    opp = [tj for tj in present if tj != tid and team.get(tj) not in (None, own)]
+    mate = [tj for tj in present if tj != tid and team.get(tj) == own]
+
+    def _near(ids):
+        if not ids:
+            return 0.0
+        pts = np.array([pos[j][t] for j in ids])
+        return float((np.linalg.norm(pts - p_i, axis=1) < near_r).sum())
+
+    def _sep(ids):
+        if not ids:
+            return 0.0
+        pts = np.array([pos[j][t] for j in ids])
+        return float(np.linalg.norm(p_i - pts.mean(axis=0)))
+
+    closing = 0.0
+    for tj in opp:
+        delta = p_i - pos[tj][t]
+        dist = float(np.linalg.norm(delta))
+        if dist < 1e-6 or dist > 2 * near_r:
+            continue
+        closing = max(closing, float(np.dot(vel[tj][t], delta / dist)))
+
+    return (carrier.convergence(tid, t, pos, vel, opp) if opp else 0.0,
+            carrier.convergence(tid, t, pos, vel, mate) if mate else 0.0,
+            _near(opp), _near(mate), _sep(opp), closing)
+
+
 def frame_features(t, present, pos, vel, per_frame, w=1280.0, h=720.0,
-                   lookback=LOOKBACK, window=WINDOW):
+                   lookback=LOOKBACK, window=WINDOW, team=None):
     """Feature rows for every candidate visible on frame `t`.
 
-    Returns (track_ids, traj_matrix, pos_matrix).
+    Returns (track_ids, traj_matrix, pos_matrix, team_matrix).
     """
     near_r = NEAR_R * (h / 720.0)
     p = {tid: pos[tid][t] for tid in present}
@@ -110,6 +158,8 @@ def frame_features(t, present, pos, vel, per_frame, w=1280.0, h=720.0,
     conv, speed, sep, accel, disp, n_near, d_near, closing = ([] for _ in range(8))
     sp_avg, cv_avg, sep_avg, near_avg = ([] for _ in range(4))
     x_norm, y_norm, d_centre, box_h, box_area = ([] for _ in range(5))
+    opp_conv, team_conv, opp_near, team_near, opp_sep, opp_closing = (
+        [] for _ in range(6))
 
     for tid in present:
         conv.append(carrier.convergence(tid, t, pos, vel, present))
@@ -152,6 +202,12 @@ def frame_features(t, present, pos, vel, per_frame, w=1280.0, h=720.0,
         box_h.append(float(y2 - y1))
         box_area.append(float((x2 - x1) * (y2 - y1)))
 
+        a, b, c_, d_, e_, f_ = _team_row(
+            tid, t, p[tid], present, pos, vel, team or {}, near_r)
+        opp_conv.append(a); team_conv.append(b)
+        opp_near.append(c_); team_near.append(d_)
+        opp_sep.append(e_); opp_closing.append(f_)
+
     traj = np.column_stack([
         _z(conv), _z(speed), _z(sep), _z(accel), _z(disp),
         _z(n_near), _z(d_near), _z(closing),
@@ -162,11 +218,15 @@ def frame_features(t, present, pos, vel, per_frame, w=1280.0, h=720.0,
         np.asarray(x_norm), np.asarray(y_norm), np.asarray(d_centre),
         _z(box_h), _z(box_area), _rank(y_norm), _rank(box_h),
     ])
-    return list(present), traj, posm
+    teamm = np.column_stack([
+        _z(opp_conv), _z(team_conv), _z(opp_near), _z(team_near),
+        _z(opp_sep), _z(opp_closing),
+    ])
+    return list(present), traj, posm, teamm
 
 
 def build_dataset(pos, vel, per_frame, labels, mask, n, shot_id,
-                  w=1280.0, h=720.0, fps=REF_FPS, ball=None):
+                  w=1280.0, h=720.0, fps=REF_FPS, ball=None, team=None):
     """Flatten a shot into candidate rows, keeping frame grouping intact.
 
     `group` records which frame each row came from, because the prediction is
@@ -175,7 +235,7 @@ def build_dataset(pos, vel, per_frame, labels, mask, n, shot_id,
     """
     lookback = max(int(round(LOOKBACK * fps / REF_FPS)), 2)
     window = max(int(round(WINDOW * fps / REF_FPS)), 4)
-    X_t, X_p, X_b, y, group, tids = [], [], [], [], [], []
+    X_t, X_p, X_b, X_tm, y, group, tids = [], [], [], [], [], [], []
     for t in range(n):
         if not mask[t] or labels[t] is None:
             continue
@@ -184,12 +244,13 @@ def build_dataset(pos, vel, per_frame, labels, mask, n, shot_id,
                    and tid in per_frame[t]]
         if len(present) < 3 or labels[t] not in present:
             continue
-        ids, traj, posm = frame_features(
+        ids, traj, posm, teamm = frame_features(
             t, present, pos, vel, per_frame,
-            w=w, h=h, lookback=lookback, window=window,
+            w=w, h=h, lookback=lookback, window=window, team=team,
         )
         X_t.append(traj)
         X_p.append(posm)
+        X_tm.append(teamm)
         row = (ball or {}).get(t, {})
         bs = np.array([float(row.get(i, 0.0)) for i in ids])
         X_b.append(np.column_stack([_z(bs), _rank(bs)]))
@@ -199,6 +260,7 @@ def build_dataset(pos, vel, per_frame, labels, mask, n, shot_id,
     if not X_t:
         return (np.zeros((0, len(TRAJ))), np.zeros((0, len(POS))),
                 np.zeros(0), np.zeros(0), np.zeros(0),
-                np.zeros((0, len(BALL))))
+                np.zeros((0, len(BALL))), np.zeros((0, len(TEAM))))
     return (np.vstack(X_t), np.vstack(X_p), np.concatenate(y),
-            np.concatenate(group), np.concatenate(tids), np.vstack(X_b))
+            np.concatenate(group), np.concatenate(tids), np.vstack(X_b),
+            np.vstack(X_tm))
